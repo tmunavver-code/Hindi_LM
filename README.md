@@ -1,111 +1,168 @@
-# COL772-HindiLLM: Assignment on Building a Hindi Language Model
+# Hindi Language Model
 
-Welcome, students, to the COL772 HindiLLM assignment repository! This assignment is designed to guide you through the process of building and training components of a Large Language Model (LLM) specifically for the Hindi language. You will be working on different stages, from data preparation and tokenization to model training.
+A decoder-only Transformer language model for Hindi, built from scratch in PyTorch, together with its own Byte-Pair-Encoding (BPE) tokenizer.
 
-## Table of Contents
-1.  [Project Structure](#project-structure)
-2.  [Setup Instructions](#setup-instructions)
-3.  [Running the Assignment Parts](#running-the-assignment-parts)
-    *   [Part A: Initial Model](#part-a-data-preparation-and-initial-model)
-    *   [Part B: BPE Tokenizer Implementation](#part-b-bpe-tokenizer-implementation)
-    *   [Part C: Training the Language Model](#part-c-training-the-language-model)
-4.  [Important Notes](#important-notes)
+- **Tokenizer:** BPE implemented from scratch (6,000-token vocabulary)
+- **Model:** 8-layer causal Transformer, about 113M parameters
+- **Training:** next-token prediction with AdamW and a cosine learning-rate schedule
 
-## Project Structure
+## Contents
+1. [Project structure](#project-structure)
+2. [Architecture](#architecture)
+3. [Setup](#setup)
+4. [How to run](#how-to-run)
+5. [Verifying the model](#verifying-the-model-optional)
 
-This repository is organized into several directories, each corresponding to a specific part of the assignment or containing shared resources.
+## Project structure
 
 ```
 .
-├── __init__.py
-├── model_format_checker.py  # Utility to check model output format
-├── run_parta.sh             # Script to run Part A
-├── run_partb.sh             # Script to run Part B
-├── run_partc.sh             # Script to run Part C
 ├── data/
-│   ├── tokenizer_corpus.txt # Corpus for tokenizer training
-│   ├── train.txt            # Training data for the language model
-│   └── valid.txt            # Validation data for the language model
+│   ├── tokenizer_corpus.txt   # text used to train the tokenizer
+│   ├── train.txt              # language-model training text
+│   └── valid.txt              # validation text
 ├── parta/
-│   ├── __init__.py
-│   ├── check.py             # Script to check Part A implementation
-│   └── model.py             # Your implementation for Part A goes here
- specific to Part A
+│   ├── model.py               # Transformer used for training
+│   ├── model_parta.py         # same architecture with weight loading (load_model / set_weights)
+│   └── check.py               # compares model outputs against reference weights
 ├── partb/
-│   ├── __init__.py
-│   ├── bpe_tokenizer.py     # Your implementation for BPE tokenizer goes here
-│   └── train_tokenizer.py   # Script to train the BPE tokenizer
-└── partc/
-    ├── __init__.py
-    ├── train_model.py       # Your implementation for model training goes here
-    └── utils.py             # Utility functions for Part C
+│   ├── bpe_tokenizer.py       # BPE tokenizer (train / encode / decode / save / load)
+│   ├── train_tokenizer.py     # CLI: train and save the tokenizer
+│   └── evaluate_tokenizer.py  # CLI: compression ratio and OOV rate
+├── partc/
+│   ├── train_model.py         # CLI: train the language model
+│   └── utils.py
+├── model_format_checker.py    # checks the format of model outputs
+├── run_parta.sh               # run the model verification
+├── run_partb.sh               # train the tokenizer
+└── run_partc.sh               # train the tokenizer (--train-tokenizer) or the model (--train-model)
 ```
 
-## Setup Instructions
+## Architecture
 
-Read the assignment document carefully to implement this code into your private repository.
-**You are responsible for protecting your code.**
+### Tokenizer (BPE)
 
-Once you have setup your private repository, fill up [this form](https://forms.office.com/r/MmSrhXrRn1).
+- Text is split on spaces, and each word is broken into characters with an end-of-word marker `<|w|>`.
+- Training repeatedly merges the most frequent adjacent pair of symbols until the vocabulary reaches 6,000 tokens. Pair counts are updated incrementally, with an index from each pair to the words that contain it.
+- Encoding replays the learned merges in the order they were learned. Characters never seen in training map to `<UNK>`.
+- Special tokens: `<PAD>`=0, `<UNK>`=1, `<SOS>`=2, `<EOS>`=3.
 
+### Language model
 
+A decoder-only (GPT-style) Transformer. Each token only attends to itself and earlier tokens, and the model is trained to predict the next token.
 
-## Running the Assignment Parts
+| Setting | Value |
+|---|---|
+| Vocabulary size | 6,000 |
+| Model width (`d_model`) | 1024 |
+| Layers | 8 |
+| Attention heads | 8 (128 dimensions each) |
+| Feed-forward width | 4096 |
+| Training context length | 256 tokens |
+| Dropout | 0.3 |
+| Parameters | about 113M |
 
-Each part of the assignment can be run using a dedicated shell script. These scripts are designed to help you execute your code and test your implementations.
+Data flow:
 
-### Part A: Data Preparation and Initial Model
+```
+token ids
+  -> embedding table (6000 x 1024) + dropout
+  -> 8 x Transformer block
+  -> final LayerNorm
+  -> output projection (1024 -> 6000)  ->  logits for the next token
+```
 
-In this part, you will focus on implementing a basic model and data collating logic.
+Each Transformer block uses pre-normalisation and residual connections:
 
-To run Part A:
+```
+x = x + MultiHeadCausalAttention(LayerNorm(x))
+x = x + FeedForward(LayerNorm(x))
+```
+
+**Multi-head causal self-attention**
+
+- One fused linear layer produces queries, keys and values, which are split into 8 heads.
+- Rotary position embeddings (RoPE) are applied to queries and keys, not to values.
+- LayerNorm is applied to queries, keys and values per head (query and key normalisation comes after RoPE).
+- Attention is `softmax(Q·Kᵀ / √d_head + M) · V`, where `M` is the causal mask (0 for allowed positions, −∞ for future positions).
+- The heads are concatenated and mixed by an output projection.
+- An optional `tanh-clipped` mode soft-caps the scores with `tau · tanh(score / tau)`.
+
+**Feed-forward block:** `Linear(1024 → 4096) → GELU → LayerNorm → Linear(4096 → 1024) → dropout`. GELU is the exact (erf) form.
+
+**Training setup** (`partc/train_model.py`)
+
+- Loss: cross-entropy over next tokens, ignoring padding.
+- Optimiser: AdamW, learning rate 1e-4, weight decay 0.1 on weight matrices only (none on biases and norm parameters).
+- Schedule: cosine annealing from 1e-4 down to 1e-5 over 30 epochs.
+- Batches: 16 sequences of up to 256 tokens, taken from random windows of the training text.
+- Mixed precision on GPU. The best checkpoint is chosen by validation loss.
+
+## Setup
+
+Requirements: Python 3, `torch`, `numpy`, `tqdm`.
+
+```bash
+pip install torch numpy tqdm
+```
+
+A GPU is strongly recommended for training the model (CUDA, or Apple MPS). Training also runs on CPU but is very slow. Run every command below from the repository root.
+
+## How to run
+
+### 1. Train the tokenizer
+
+```bash
+bash run_partc.sh --train-tokenizer
+```
+
+This trains a 6,000-token tokenizer on `data/tokenizer_corpus.txt` plus `data/train.txt` and saves it to `partb/final_tokenizer/`.
+
+To train on the tokenizer corpus alone, with the vocabulary size of your choice:
+
+```bash
+python -m partb.train_tokenizer \
+    --input_corpus_path ./data/tokenizer_corpus.txt \
+    --output_tokenizer_path ./partb/final_tokenizer/ \
+    --vocab_size 6000
+```
+
+### 2. Evaluate the tokenizer (optional)
+
+```bash
+python -m partb.evaluate_tokenizer \
+    --input_corpus_path ./data/tokenizer_corpus.txt \
+    --tokenizer_path ./partb/final_tokenizer/
+```
+
+This reports the compression ratio and the out-of-vocabulary rate.
+
+### 3. Train the language model
+
+```bash
+bash run_partc.sh --train-model
+```
+
+or directly:
+
+```bash
+python -m partc.train_model \
+    --train_path ./data/train.txt \
+    --valid_path ./data/valid.txt \
+    --tokenizer_path ./partb/final_tokenizer/ \
+    --output_model_path ./partc/final_model/
+```
+
+The model is saved to `partc/final_model/`. Training prints train and validation loss each epoch. Perplexity is `exp(validation loss)`.
+
+On a single free-tier GPU (Kaggle T4) the full 30 epochs take about an hour. The best validation perplexity in the reference run was about 62.6.
+
+## Verifying the model (optional)
+
+`parta/check.py` feeds a batch through the model and compares the logits with reference weights and outputs:
+
 ```bash
 bash run_parta.sh
 ```
-You will need to implement the necessary logic in `parta/model.py` and ensure `parta/check.py` passes.
 
-### Part B: BPE Tokenizer Implementation
-
-Part B involves implementing a Byte Pair Encoding (BPE) tokenizer from scratch or using a library.
-
-To run Part B:
-```bash
-bash run_partb.sh
-```
-Your BPE tokenizer implementation will go into `partb/bpe_tokenizer.py`. The `partb/train_tokenizer.py` script will use your implementation to train a tokenizer on `data/tokenizer_corpus.txt`.
-
-### Part C: Training the Language Model
-
-In Part C, you will integrate your tokenizer and implement the training loop for a language model.
-
-To run Part C:
-```bash
-bash /run_partc.sh --train-tokenizer|--train-model
-```
-The core training logic will reside in `partc/train_model.py`.
-
-## Important Notes
-
-*   **Read the problem statement carefully:** Before starting any part, make sure you thoroughly understand the requirements and expectations.
-*   **Incremental Development:** Work on one part at a time. Test your code frequently.
-*   **Use the provided data:** The `data/` directory contains the necessary text files for training your tokenizer and language model.
-*   **Check scripts:** The `run_part*.sh` scripts and `check.py` files are crucial for verifying your implementation. Make sure your code runs correctly through these scripts.
-*   **Code Style:** Maintain clean, readable, and well-commented code.
-
-## Queries and Forum
-
-All queries and discussion related to the assignment must be done on Piazza. Any direct messages/emails to TAs will not be entertained.
-
-----
-
-Good luck with the assignment! We hope you find this a rewarding learning experience.
-
-
-# Changlog
-
-**How to run `evaluate_tokenizer.py` file?**
-
-Run the following command form the ROOT of the package. Do not run from `partb/` directory.
-```
-python -m partb.evaluate_tokenizer --input_corpus_path ./data/tokenizer_corpus.txt --tokenizer_path <path to your tokenizer>
-```
+It downloads the reference test cases from Hugging Face on the first run, so it needs `git` and network access. `check.py` imports `load_model` from `parta/model.py`. That function lives in `parta/model_parta.py`, so to run the check, copy `parta/model_parta.py` over `parta/model.py` first, and restore the original afterwards before training.
